@@ -4,9 +4,9 @@ import os
 import random
 import time
 from datetime import datetime
-from typing import Optional, Union
+from typing import Optional
 
-from openai import OpenAI, AzureOpenAI
+from openai import OpenAI
 from openai.types.chat import ChatCompletionMessageParam
 
 
@@ -29,22 +29,25 @@ MAX_TOKENS_OUT = int(
 )  # must fit monologue + message + memory updates
 
 
-def _make_client() -> Union[OpenAI, AzureOpenAI]:
+def _make_client() -> OpenAI:
     if os.environ.get("OPENAI_API_KEY"):
         return OpenAI(
             api_key=os.environ.get("OPENAI_API_KEY", ""),
             organization=os.environ.get("OPENAI_ORGANIZATION_ID", "") or None,
             base_url=os.environ.get("OPENAI_BASE_URL", "") or None,
         )
-    return AzureOpenAI(
-        api_key=os.environ.get("AZURE_OPENAI_KEY", ""),
-        azure_endpoint=os.environ.get("AZURE_ENDPOINT", ""),
-        api_version=os.environ.get("AZURE_API_VERSION", ""),
+    endpoint = os.environ.get("AZURE_ENDPOINT")
+    api_key = os.environ.get("AZURE_OPENAI_KEY")
+    if not endpoint or not api_key:
+        raise ValueError("Azure OpenAI requires AZURE_ENDPOINT and AZURE_OPENAI_KEY")
+    return OpenAI(
+        api_key=api_key,
+        base_url=f"{endpoint.rstrip('/')}/openai/v1/",
     )
 
 
 def call_llm(
-    client: Union[OpenAI, AzureOpenAI], model: str, messages: list
+    client: OpenAI, model: str, messages: list[ChatCompletionMessageParam]
 ) -> Optional[dict]:
     """Pure function: makes LLM API call, returns parsed JSON dict or None."""
     try:
@@ -52,10 +55,17 @@ def call_llm(
             model=model,
             messages=messages,
             response_format={"type": "json_object"},
-            max_tokens=MAX_TOKENS_OUT,
+            max_completion_tokens=MAX_TOKENS_OUT,
             timeout=30,
         )
-        raw = response.choices[0].message.content or "{}"
+        choice = response.choices[0]
+        raw = choice.message.content
+        if choice.finish_reason != "stop" or not raw:
+            logger.warning(
+                "Agent LLM did not return a complete response (finish_reason=%s)",
+                choice.finish_reason,
+            )
+            return None
         result = json.loads(raw)
         monologue = result.get("internal_monologue", "")
         logger.debug("Monologue: %s", monologue)

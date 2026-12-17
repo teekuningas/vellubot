@@ -248,10 +248,9 @@ Mentioning the bot's name anywhere in a message adds `URGE_MENTION_BOOST` to urg
 | `OPENAI_ORGANIZATION_ID` | None | OpenAI organization ID |
 | `OPENAI_BASE_URL` | None | Custom OpenAI-compatible endpoint |
 | `AZURE_OPENAI_KEY` | None | Azure OpenAI key |
-| `AZURE_ENDPOINT` | None | Azure endpoint URL |
-| `AZURE_API_VERSION` | None | Azure API version |
-| `OPENAI_MODEL` | `gpt-4o-mini` | LLM model name |
-| `OPENAI_MAX_TOKENS_OUT` | `1024` | Max output tokens |
+| `AZURE_ENDPOINT` | None | Azure resource URL; the bot appends `/openai/v1/` without a dated API version |
+| `OPENAI_MODEL` | `gpt-4o-mini` | LLM model name, or deployment name on Azure |
+| `OPENAI_MAX_TOKENS_OUT` | `1024` | Completion token limit, including any reasoning tokens |
 
 ### Urge Tuning
 
@@ -308,11 +307,13 @@ def call_llm(client, model, messages):
         model=model,
         messages=messages,
         response_format={"type": "json_object"},
-        max_tokens=MAX_TOKENS_OUT,
+        max_completion_tokens=MAX_TOKENS_OUT,
         timeout=30,
     )
-    raw = response.choices[0].message.content or "{}"
-    return json.loads(raw)
+    choice = response.choices[0]
+    if choice.finish_reason != "stop" or not choice.message.content:
+        return None
+    return json.loads(choice.message.content)
 ```
 
 This is the slow part that justifies a thread. Everything else stays on main thread.
