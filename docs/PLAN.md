@@ -24,14 +24,13 @@ The main thread (IRC reactor) is the **sole owner of all mutable state**. Thread
 ```
 Main thread (IRC reactor event loop)
   ├── Owns all state: history, memories, seen, urge, settings
-  ├── IRC events (on_pubmsg, on_welcome, etc.)
+  ├── IRC events (on_pubmsg checks urge; on_welcome starts periodic work)
   ├── Prepares inputs, dispatches work to thread pool
   ├── _drain_outbox() — processes structured results from workers
   │     ├── AgentResult → apply memory updates, record bot message, save, send IRC
   │     ├── FeedResult  → update seen, add feed messages to history, save, send IRC
-  │     └── str         → send as IRC message (errors, etc.)
+  │     └── feed_error  → clear feed busy flag; the error is logged
   ├── _tick_feeds()  — submits feed worker with copied inputs
-  ├── _tick_agent()  — checks urge, submits agent worker with prepared LLM messages
   └── _tick_save()   — periodic unconditional save of all state
 
 ThreadPoolExecutor (max_workers=2)
@@ -59,44 +58,19 @@ Everything else runs on the main thread: state mutation, urge logic, persistence
 
 ## 1. The Urge Accumulator
 
-The core mechanism that decides *when* the bot speaks.
+The urge accumulator decides when to ask the model; the model still decides whether to speak.
 
 ### Design
 
-A single `_urge` float accumulates continuously. Both time and messages add to it incrementally.
-
-```
-# on each incoming message (from others):
-_urge += dt_hours / URGE_TIME_DIVISOR   # time since last message/tick
-_urge += 1.0 / URGE_MSG_DIVISOR         # the message itself
-
-# on background tick:
-_urge += dt_hours / URGE_TIME_DIVISOR   # time since last message/tick
-
-# if bot's name appears anywhere in message:
-_urge += URGE_MENTION_BOOST             # mention boost
-```
+Only new channel messages from others can add urge. Before adding `1 / URGE_MSG_DIVISOR`, the bot subtracts one unit per 30 minutes elapsed, flooring the balance at zero. There is no background chat timer, so silence alone can never trigger a call.
 
 ### Trigger
 
-Evaluated on every incoming message (`on_pubmsg`) and every background tick (every `check_interval` seconds). When `_urge >= threshold`, the bot calls the LLM — **unless a call is already in progress**, in which case urge keeps accumulating until the running call finishes.
+When chat is enabled and no model call is running, a standalone mention of the bot's nickname or reaching the threshold triggers a call. Either trigger spends all accumulated urge before the model answers, even if it stays silent. Messages received during a call still go into history but don't trigger another call or add urge.
 
 ### Gaussian threshold
 
 Each cycle draws a new threshold from `gauss(URGE_THRESHOLD_MU, URGE_THRESHOLD_SIGMA)` floored at 0.5. This makes the bot's rhythm slightly unpredictable.
-
-### When urge goes UP / DOWN
-
-| Event | Effect |
-|---|---|
-| Someone sends a message | `+1/URGE_MSG_DIVISOR` |
-| Bot's name mentioned | `+URGE_MENTION_BOOST` on top |
-| Time passes silently | grows continuously |
-| Urge crosses threshold → LLM called | `urge = max(0, urge − URGE_TRIGGER_COST)`, new threshold drawn |
-| `!chat_enabled` toggled off | full reset to 0 |
-| Bot's own messages | no effect (prevents self-hype loops) |
-
-Urge is **not** zeroed on trigger — it is reduced by `URGE_TRIGGER_COST`. This allows sustaining short back-and-forth conversation.
 
 ---
 
@@ -137,7 +111,7 @@ Two messages sent to the API:
 {
   "internal_monologue": "chain-of-thought reasoning before deciding",
   "should_speak": true,
-  "message_to_send": "moi, mitä kuuluu",
+  "message_to_send": "Moi!",
   "memory_updates": [
     {"slot": 2, "content": "sipsu tykkää mekaanisista näppäimistöistä"},
     {"slot": 5, "content": null}
@@ -153,7 +127,7 @@ Two messages sent to the API:
 ### API details
 
 - `response_format={"type": "json_object"}` — works on both OpenAI and Azure OpenAI
-- `max_tokens=MAX_TOKENS_OUT` (default 1024) — enough for monologue + message + memory updates
+- `max_completion_tokens=MAX_TOKENS_OUT` (default 1024) — includes reasoning and visible output
 - `timeout=30` seconds
 - On any failure: logged, bot stays silent, `_agent_running` cleared.
 
@@ -202,7 +176,9 @@ The history buffer holds up to 1000 messages (`HISTORY_CAP`). The LLM only sees 
 Static Finnish text establishing:
 
 - **Personality**: calm and thoughtful regular channel presence
-- **Direct address rule**: if someone mentions the bot's name, respond almost always
+- **Direct address rule**: respond naturally and stay on topic
+- **Unprompted replies**: only add something concrete to the current conversation, not generic check-ins
+- **Links**: the bot cannot open pages and must not claim to have seen their contents
 - **Language**: Finnish by default, English if addressed in English
 - **Brevity**: one or two sentences usually enough
 - **Memory discipline**: preserve existing, update only when genuinely needed
@@ -219,7 +195,7 @@ Static Finnish text establishing:
 `!chat_enabled` — toggles autonomous chat on/off. Resets urge on disable.
 
 ### Direct address
-Mentioning the bot's name anywhere in a message adds `URGE_MENTION_BOOST` to urge, usually triggering an immediate LLM call.
+A standalone mention such as `vellubot:` or `@vellubot` bypasses the urge threshold when chat is enabled and the bot is idle.
 
 ---
 
@@ -256,20 +232,17 @@ Mentioning the bot's name anywhere in a message adds `URGE_MENTION_BOOST` to urg
 
 | Variable | Default | Effect |
 |---|---|---|
-| `URGE_TIME_DIVISOR` | `50.0` | Hours of silence to accumulate 1.0 urge. Lower = speaks sooner. |
 | `URGE_MSG_DIVISOR` | `20.0` | Messages needed for 1.0 urge. Lower = speaks after fewer messages. |
-| `URGE_MENTION_BOOST` | `2.0` | Urge added when bot's name is mentioned. |
-| `URGE_TRIGGER_COST` | `1.0` | Urge subtracted per LLM call. Lower = sustains conversation longer. |
 | `URGE_THRESHOLD_MU` | `1.0` | Mean of gaussian trigger threshold. Higher = needs more urge to trigger. |
 | `URGE_THRESHOLD_SIGMA` | `0.2` | Stddev of gaussian threshold. Higher = more unpredictable timing. |
 
-**Testing tip**: `URGE_TIME_DIVISOR=0.01 URGE_MSG_DIVISOR=3.0` triggers in seconds/messages rather than hours.
+**Testing tip**: `URGE_MSG_DIVISOR=3.0` lets a short burst of messages cross the threshold.
 
 ---
 
 ## 8. Robustness
 
-- **Feed checking fails** → worker puts error message in outbox, main thread clears `_feed_busy`, next tick retries.
+- **Feed checking fails** → worker logs the error, main thread clears `_feed_busy`, next tick retries without posting to IRC.
 - **LLM call fails** → worker puts error result in outbox, main thread clears `_agent_running`, bot stays silent.
 - **Malformed JSON from LLM** → memories untouched, no message sent.
 - **Concurrent triggers** → `_agent_running` flag prevents double LLM calls (checked on main thread, no lock needed).

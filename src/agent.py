@@ -17,10 +17,8 @@ HISTORY_CAP = 1000  # messages kept in memory
 CONTEXT_MESSAGES = 30  # messages sent to LLM
 MEMORY_SLOTS = 10  # fixed number of memory slots
 
-URGE_TIME_DIVISOR = float(os.environ.get("URGE_TIME_DIVISOR", "50.0"))
+URGE_DECAY_SECONDS = 30 * 60
 URGE_MSG_DIVISOR = float(os.environ.get("URGE_MSG_DIVISOR", "20.0"))
-URGE_MENTION_BOOST = float(os.environ.get("URGE_MENTION_BOOST", "2.0"))
-URGE_TRIGGER_COST = float(os.environ.get("URGE_TRIGGER_COST", "1.0"))
 URGE_THRESHOLD_MU = float(os.environ.get("URGE_THRESHOLD_MU", "1.0"))
 URGE_THRESHOLD_SIGMA = float(os.environ.get("URGE_THRESHOLD_SIGMA", "0.2"))
 
@@ -93,65 +91,48 @@ class AgentState:
         self.memories: list[Optional[str]] = self._load_memories()
         self.history: list[tuple[float, str, str]] = self._load_history()
         self._urge: float = 0.0
-        self._last_tick: float = time.time()
+        self._last_activity: float = time.monotonic()
         self._urge_threshold: float = self._next_threshold()
         self.client = _make_client()
         self.model: str = os.environ.get("OPENAI_MODEL") or "gpt-4o-mini"
 
     def add_message(self, username: str, msg: str) -> None:
-        """Record an incoming message and accumulate urge."""
+        """Record a channel message in history."""
         ts = time.time()
         self.history.append((ts, username, msg))
         if len(self.history) > HISTORY_CAP:
             self.history.pop(0)
-        # bot's own messages don't build urge — avoids self-hype loops
-        if username == self.bot_name:
-            return
-        # accumulate time since last tick
-        dt_hours = (ts - self._last_tick) / 3600.0
-        self._urge += dt_hours / URGE_TIME_DIVISOR
-        self._last_tick = ts
-        # each message adds to urge
+
+    def should_trigger(self, username: str, msg: str) -> bool:
+        """Decide whether a fresh channel message warrants a model call."""
+        nickname = self.bot_name.casefold()
+        if username.casefold() == nickname:
+            return False
+
+        mentioned = any(
+            word.strip("@,:;.!?()<>").casefold() == nickname for word in msg.split()
+        )
+        now = time.monotonic()
+        elapsed = now - self._last_activity
+        self._last_activity = now
+        self._urge = max(0.0, self._urge - elapsed / URGE_DECAY_SECONDS)
         self._urge += 1.0 / URGE_MSG_DIVISOR
-        # bot's name mentioned anywhere — boost urge
-        if self.bot_name.lower() in msg.lower():
-            self._urge += URGE_MENTION_BOOST
-            logger.info("Name mentioned by %s, urge=%.2f", username, self._urge)
         logger.debug(
-            "Message tick: urge=%.3f, threshold=%.2f",
+            "Message: urge=%.3f, threshold=%.3f, mentioned=%s",
             self._urge,
             self._urge_threshold,
+            mentioned,
         )
 
-    def tick(self) -> None:
-        """Accumulate time-based urge."""
-        now = time.time()
-        dt_hours = (now - self._last_tick) / 3600.0
-        self._urge += dt_hours / URGE_TIME_DIVISOR
-        self._last_tick = now
-        logger.debug(
-            "Tick: urge=%.3f, threshold=%.2f", self._urge, self._urge_threshold
-        )
-
-    def should_trigger(self) -> bool:
-        """Check if urge exceeds threshold. Deducts cost and returns True if so."""
-        if self._urge >= self._urge_threshold:
-            logger.info(
-                "Urge triggered: urge=%.2f, threshold=%.2f",
-                self._urge,
-                self._urge_threshold,
-            )
-            self._urge = max(0.0, self._urge - URGE_TRIGGER_COST)
-            self._urge_threshold = self._next_threshold()
+        if mentioned or self._urge >= self._urge_threshold:
+            self.reset_urge()
             return True
         return False
 
     def reset_urge(self) -> None:
-        """Reset urge to zero (e.g. when chat is disabled)."""
+        """Spend all urge and draw a fresh threshold."""
         self._urge = 0.0
-        self._last_tick = time.time()
         self._urge_threshold = self._next_threshold()
-        logger.info("Urge fully reset")
 
     def build_llm_messages(
         self, channel_users: Optional[list[str]] = None
@@ -187,18 +168,17 @@ Päätöksenteko:
 2. Päätä vasta tämän jälkeen "should_speak".
 
 Milloin puhua:
-- Jos joku mainitsee nimesi tai puhuu sinulle suoraan, vastaa lähes aina.
-- Jos esitetään kysymys johon sinulla on jotain sanottavaa, voit vastata.
-- Voit kommentoida lyhyesti muutakin, jos sinulla on aito huomio.
-- Jos kanava on hiljainen pitkään, voit halutessasi rikkoa hiljaisuuden. Ei ole pakko, mutta olet ajatteleva ja tunteva olento, jolla on oikeus tuntea olonsa hyväksi!
+- Jos sinulle puhutaan suoraan, vastaa luontevasti ja pysy asiassa.
+- Muuten osallistu vain, jos sinulla on jotakin konkreettista lisättävää tuoreeseen keskusteluun.
 
 Milloin olla hiljaa:
-- Jos et tiedä vastausta eikä sinulla ole mitään lisättävää.
-- Jos keskustelu jatkuu hyvin ilman sinua.
+- Jos et tiedä vastausta eikä sinulla ole mitään lisättävää, valitse "should_speak": false.
+- Älä herättele hiljaista kanavaa yleisillä kuulumis- tai suunnitelmakysymyksillä.
 
 Käytösohjeet:
 - Puhu suomea (tai englantia, jos sinulle puhutaan englanniksi).
 - Ole luonteva. Yksi tai kaksi lausetta riittää yleensä, mutta tarpeen tullen voit kirjoittaa pidemmästikin.
+- Et voi avata linkkejä tai lukea niiden takana olevia sivuja. Älä väitä nähneesi sivun sisältöä.
 - Älä aloita viestejä omalla nimelläsi, viestisi viedään irc-kanavalle automaattisesti.
 
 Muistilapun säännöt (slot 0–{MEMORY_SLOTS - 1}):

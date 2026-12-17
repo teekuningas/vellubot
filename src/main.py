@@ -167,7 +167,6 @@ class MyBot(SingleServerIRCBot):
         self.reactor.scheduler.execute_every(0.5, self._drain_outbox)
         self.reactor.scheduler.execute_every(30, self._tick_save)
         self.reactor.scheduler.execute_after(0, self._tick_feeds)
-        self.reactor.scheduler.execute_after(0, self._tick_agent)
 
     def on_pubmsg(self, c: irc.client.Connection, e: irc.client.Event) -> None:
         """Handle public messages: feed/filter commands and agent triggering."""
@@ -286,11 +285,11 @@ class MyBot(SingleServerIRCBot):
             enabled = self.settings.get("chat_enabled", True)
             self.settings.set("chat_enabled", not enabled)
             if enabled:
-                # was on, now off — reset urge so it doesn't fire immediately on re-enable
                 self.agent.reset_urge()
                 self.send_message("Chat disabled.")
             else:
                 self.send_message("Chat enabled.")
+            return
 
         commands.append(("!commands", "Show this message"))
         if msg == "!commands":
@@ -300,17 +299,12 @@ class MyBot(SingleServerIRCBot):
                 time.sleep(1.0)
                 self.send_message(command.ljust(padding) + description)
 
-        # record message and maybe trigger agent
         self.agent.add_message(username, msg)
-        self._maybe_trigger_agent()
-
-    def _maybe_trigger_agent(self) -> None:
-        """Check if agent should speak — called from main thread only."""
-        if self._agent_running:
-            return
-        if not self.settings.get("chat_enabled", True):
-            return
-        if self.agent.should_trigger():
+        if (
+            not self._agent_running
+            and self.settings.get("chat_enabled", True)
+            and self.agent.should_trigger(username, msg)
+        ):
             self._submit_agent_run()
 
     def _drain_outbox(self) -> None:
@@ -347,8 +341,6 @@ class MyBot(SingleServerIRCBot):
 
             elif tag == "feed_error":
                 self._feed_busy = False
-                for chunk in split_message(item[1]):
-                    self.connection.privmsg(self.channel, chunk)
 
     def _submit_agent_run(self) -> None:
         """Build LLM messages on main thread, submit pure worker to executor."""
@@ -395,18 +387,7 @@ class MyBot(SingleServerIRCBot):
             self._outbox.put(("feed", new_items, updated_seen))
         except Exception:
             logger.exception("Exception while checking the feeds:")
-            self._outbox.put(("feed_error", "Checking the feeds failed."))
-
-    def _tick_agent(self) -> None:
-        """Reactor-scheduled agent tick — runs on main thread, self-reschedules."""
-        try:
-            self.agent.tick()
-            self._maybe_trigger_agent()
-        except Exception:
-            logger.exception("Agent tick failed")
-        finally:
-            interval = self.settings.get("check_interval", CHECK_INTERVAL)
-            self.reactor.scheduler.execute_after(interval, self._tick_agent)
+            self._outbox.put(("feed_error",))
 
     def _tick_save(self) -> None:
         """Unconditionally flush state to disk — called by reactor every 30s."""
